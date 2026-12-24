@@ -270,6 +270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let batteryItem = NSMenuItem(title: "电池 —", action: nil, keyEquivalent: "")
     var lastStatsRefresh = Date.distantPast
     let statsMinInterval: TimeInterval = 5
+    var reopenAfterRefresh = false
 
     var watcher: Process?
     var builtinID: CGDirectDisplayID = 0
@@ -426,6 +427,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         queryState()
         updateMenu()
         updateStats(manual: true)
+        reopenAfterRefresh = true      // 点刷新后菜单重开，保持界面可见
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard reopenAfterRefresh else { return }
+        reopenAfterRefresh = false
+        DispatchQueue.main.async { [weak self] in
+            self?.statusItem.button?.performClick(nil)
+        }
     }
 }
 
