@@ -270,7 +270,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let batteryItem = NSMenuItem(title: "电池 —", action: nil, keyEquivalent: "")
     var lastStatsRefresh = Date.distantPast
     let statsMinInterval: TimeInterval = 5
-    var reopenAfterRefresh = false
 
     var watcher: Process?
     var builtinID: CGDirectDisplayID = 0
@@ -299,8 +298,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.delegate = self
         offItem.target = self
         onItem.target = self
-        let refreshItem = NSMenuItem(title: "刷新状态", action: #selector(refresh), keyEquivalent: "")
-        refreshItem.target = self
+        // 「刷新状态」用嵌入的 NSButton：点击不会关闭菜单，只原地更新数据
+        let refreshItem = NSMenuItem()
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 180, height: 24))
+        let refreshButton = NSButton(title: "刷新状态", target: self, action: #selector(refresh))
+        refreshButton.isBordered = false
+        refreshButton.alignment = .left
+        refreshButton.font = NSFont.menuFont(ofSize: 0)
+        refreshButton.frame = NSRect(x: 14, y: 1, width: 160, height: 22)
+        container.addSubview(refreshButton)
+        refreshItem.view = container
         let quitItem = NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         menu.addItem(builtinOnItem)
@@ -426,16 +433,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func refresh() {
         queryState()
         updateMenu()
-        updateStats(manual: true)
-        reopenAfterRefresh = true      // 点刷新后菜单重开，保持界面可见
-    }
-
-    func menuDidClose(_ menu: NSMenu) {
-        guard reopenAfterRefresh else { return }
-        reopenAfterRefresh = false
-        DispatchQueue.main.async { [weak self] in
-            self?.statusItem.button?.performClick(nil)
-        }
+        updateStats(manual: true)      // 原地更新，菜单保持打开
     }
 }
 
