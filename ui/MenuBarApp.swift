@@ -268,7 +268,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let memItem = NSMenuItem(title: "内存 —", action: nil, keyEquivalent: "")
     let loadItem = NSMenuItem(title: "负载 —", action: nil, keyEquivalent: "")
     let batteryItem = NSMenuItem(title: "电池 —", action: nil, keyEquivalent: "")
-    var statsTimer: Timer?
+    var lastStatsRefresh = Date.distantPast
+    let statsMinInterval: TimeInterval = 5
 
     var watcher: Process?
     var builtinID: CGDirectDisplayID = 0
@@ -320,11 +321,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if desiredOff() || !builtinOn { startWatcher() }
         updateMenu()
 
-        updateStats()
-        statsTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.updateStats()
-        }
-        RunLoop.main.add(statsTimer!, forMode: .common)
+        _ = sampleCPUUsage()        // 仅记录 CPU tick 基准，不刷新界面
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -333,7 +330,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStats()
     }
 
-    func updateStats() {
+    func updateStats(manual: Bool = false) {
+        let now = Date()
+        if now.timeIntervalSince(lastStatsRefresh) < statsMinInterval {
+            if manual { NSSound.beep() }   // 距上次刷新不足 5 秒：不刷新
+            return
+        }
+        lastStatsRefresh = now
         let cpu = sampleCPUUsage()
         let cpuTemp = smctempValue("-c")
         let gpuTemp = smctempValue("-g")
@@ -422,6 +425,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func refresh() {
         queryState()
         updateMenu()
+        updateStats(manual: true)
     }
 }
 
