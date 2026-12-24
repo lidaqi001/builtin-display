@@ -358,6 +358,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var lastStatsRefresh = Date.distantPast
     let statsMinInterval: TimeInterval = 5
     var isRefreshing = false
+    var cooldownTimer: Timer?
     var hasStats = false
 
     var watcher: Process?
@@ -381,7 +382,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let button = statusItem.button {
             button.image = statusImage()
             button.imagePosition = .imageOnly
-            button.toolTip = "内置屏开关"
         }
 
         menu.delegate = self
@@ -461,7 +461,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let style = NSMutableParagraphStyle()
         style.tabStops = [NSTextTab(textAlignment: .left, location: 52, options: [:])]
         let m = NSMutableAttributedString(string: label + "\t",
-            attributes: [.font: labelFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: style])
+            attributes: [.font: labelFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
         m.append(NSAttributedString(string: value, attributes: [.font: valueFont, .foregroundColor: color]))
         field.attributedStringValue = m
     }
@@ -472,7 +472,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let style = NSMutableParagraphStyle()
         style.tabStops = [NSTextTab(textAlignment: .left, location: 52, options: [:])]
         let m = NSMutableAttributedString(string: label + "\t",
-            attributes: [.font: labelFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: style])
+            attributes: [.font: labelFont, .foregroundColor: NSColor.labelColor, .paragraphStyle: style])
         for (i, part) in parts.enumerated() {
             if i > 0 { m.append(NSAttributedString(string: "  ", attributes: [.font: valueFont])) }
             m.append(NSAttributedString(string: part.0, attributes: [.font: valueFont, .foregroundColor: part.1]))
@@ -495,15 +495,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         batteryItem.isHidden = false
     }
 
+    /// 刷新完成后进入 5 秒冷却：按钮变灰并显示倒计时，结束后自动恢复可点
+    func updateCooldownUI() {
+        guard !isRefreshing else { return }
+        let remain = statsMinInterval - Date().timeIntervalSince(lastStatsRefresh)
+        if remain > 0 {
+            refreshRow?.setTitle("刷新状态（\(Int(ceil(remain)))s）")
+            refreshRow?.setEnabled(false)
+        } else {
+            cooldownTimer?.invalidate(); cooldownTimer = nil
+            refreshRow?.setTitle("刷新状态")
+            refreshRow?.setEnabled(true)
+        }
+    }
+
     func updateStats(manual: Bool = false) {
-        if isRefreshing { if manual { NSSound.beep() }; return }
+        if isRefreshing { return }
         let now = Date()
         if now.timeIntervalSince(lastStatsRefresh) < statsMinInterval {
-            if manual { NSSound.beep() }   // 距上次刷新不足 5 秒：不刷新
+            updateCooldownUI()
             return
         }
+        cooldownTimer?.invalidate(); cooldownTimer = nil
         lastStatsRefresh = now
         isRefreshing = true
+        refreshRow?.setTitle("刷新状态")
         refreshRow?.setEnabled(false)
         refreshSpinner?.isHidden = false
         refreshSpinner?.startAnimation(nil)
@@ -525,7 +541,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.hasStats = true
                 self.refreshSpinner?.stopAnimation(nil)
                 self.refreshSpinner?.isHidden = true
-                self.refreshRow?.setEnabled(true)
+                self.updateCooldownUI()
+                self.cooldownTimer?.invalidate()
+                let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+                    self?.updateCooldownUI()
+                }
+                self.cooldownTimer = timer
+                RunLoop.main.add(timer, forMode: .common)
             }
         }
     }
