@@ -36,7 +36,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 <key>CFBundleExecutable</key><string>BuiltinDisplay</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
-<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleShortVersionString</key><string>1.1.0</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>LSUIElement</key><true/>
@@ -45,7 +45,7 @@ cat > "$APP/Contents/Info.plist" <<'EOF'
 EOF
 
 # 4) Compile
-swiftc -O -framework AppKit -framework CoreGraphics \
+swiftc -O -framework AppKit -framework CoreGraphics -framework IOKit \
   -o "$BIN/BuiltinDisplay" "$ROOT/ui/MenuBarApp.swift"
 codesign --force --deep -s - "$APP" >/dev/null 2>&1 || true
 

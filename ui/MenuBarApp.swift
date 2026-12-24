@@ -253,23 +253,112 @@ if CommandLine.arguments.contains("--watch") {
     exit(0)
 }
 
+// MARK: - 可点击的自绘菜单行（与信息行统一风格）
+
+final class MenuActionRow: NSView {
+    var onClick: (() -> Void)?
+    var rowEnabled = true { didSet { updateStyle() } }
+    private var hovered = false { didSet { updateStyle() } }
+    private let iconView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private let chevronLabel = NSTextField(labelWithString: "›")
+
+    init(title: String, symbol: String, width: CGFloat = 260) {
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: 26))
+        let img = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        img?.isTemplate = true
+        iconView.image = img
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.frame = NSRect(x: 14, y: 5, width: 16, height: 16)
+        iconView.contentTintColor = .labelColor
+        addSubview(iconView)
+
+        titleLabel.stringValue = title
+        titleLabel.font = NSFont.menuFont(ofSize: 0)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.sizeToFit()
+        var tf = titleLabel.frame
+        tf.origin.x = 38
+        tf.size.width = width - 38 - 34
+        tf.origin.y = round((bounds.height - tf.height) / 2)
+        titleLabel.frame = tf
+        addSubview(titleLabel)
+
+        chevronLabel.font = NSFont.menuFont(ofSize: 0)
+        chevronLabel.alignment = .right
+        chevronLabel.sizeToFit()
+        var cf = chevronLabel.frame
+        cf.origin.x = width - 14 - cf.width
+        cf.origin.y = round((bounds.height - cf.height) / 2)
+        chevronLabel.frame = cf
+        addSubview(chevronLabel)
+
+        updateStyle()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func setTitle(_ s: String) { titleLabel.stringValue = s }
+    func setEnabled(_ e: Bool) { rowEnabled = e }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
+    }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
+    override func mouseDown(with event: NSEvent) {
+        if rowEnabled { onClick?() }
+    }
+
+    private func updateStyle() {
+        let active = hovered && rowEnabled
+        let fg: NSColor = !rowEnabled ? .disabledControlTextColor : (active ? .white : .labelColor)
+        titleLabel.textColor = fg
+        iconView.contentTintColor = fg
+        chevronLabel.textColor = active ? .white : (rowEnabled ? .secondaryLabelColor : .disabledControlTextColor)
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if hovered && rowEnabled {
+            NSColor.selectedContentBackgroundColor.setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 1), xRadius: 5, yRadius: 5).fill()
+        }
+    }
+}
+
 // MARK: - 菜单栏 App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     let menu = NSMenu()
 
-    let builtinOnItem = NSMenuItem(title: "内置屏", action: nil, keyEquivalent: "")
-    let offItem = NSMenuItem(title: "关闭内置屏（只用外接屏）", action: #selector(off), keyEquivalent: "")
-    let onItem = NSMenuItem(title: "打开内置屏", action: #selector(on), keyEquivalent: "")
+    // 非点击的信息行用自绘文本视图：不会高亮、不会触发菜单选择
+    let builtinOnItem = NSMenuItem()
+    let toggleItem = NSMenuItem()
+    let cpuItem = NSMenuItem()
+    let gpuItem = NSMenuItem()
+    let memItem = NSMenuItem()
+    let loadItem = NSMenuItem()
+    let batteryItem = NSMenuItem()
+    let refreshItem = NSMenuItem()
 
-    let cpuItem = NSMenuItem(title: "CPU —", action: nil, keyEquivalent: "")
-    let gpuItem = NSMenuItem(title: "GPU —", action: nil, keyEquivalent: "")
-    let memItem = NSMenuItem(title: "内存 —", action: nil, keyEquivalent: "")
-    let loadItem = NSMenuItem(title: "负载 —", action: nil, keyEquivalent: "")
-    let batteryItem = NSMenuItem(title: "电池 —", action: nil, keyEquivalent: "")
+    var headerField: NSTextField!
+    var cpuField: NSTextField!
+    var gpuField: NSTextField!
+    var memField: NSTextField!
+    var loadField: NSTextField!
+    var batteryField: NSTextField!
+    var toggleRow: MenuActionRow!
+    var refreshRow: MenuActionRow!
+    var refreshSpinner: NSProgressIndicator!
+
     var lastStatsRefresh = Date.distantPast
     let statsMinInterval: TimeInterval = 5
+    var isRefreshing = false
+    var hasStats = false
 
     var watcher: Process?
     var builtinID: CGDirectDisplayID = 0
@@ -296,27 +385,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         menu.delegate = self
-        offItem.target = self
-        onItem.target = self
-        // 「刷新状态」用嵌入的 NSButton：点击不会关闭菜单，只原地更新数据
-        let refreshItem = NSMenuItem()
-        let container = NSView(frame: NSRect(x: 0, y: 0, width: 180, height: 24))
-        let refreshButton = NSButton(title: "刷新状态", target: self, action: #selector(refresh))
-        refreshButton.isBordered = false
-        refreshButton.alignment = .left
-        refreshButton.font = NSFont.menuFont(ofSize: 0)
-        refreshButton.frame = NSRect(x: 14, y: 1, width: 160, height: 22)
-        container.addSubview(refreshButton)
-        refreshItem.view = container
+
+        // 信息行
+        headerField = makeInfoItem(builtinOnItem)
+        cpuField = makeInfoItem(cpuItem)
+        gpuField = makeInfoItem(gpuItem)
+        memField = makeInfoItem(memItem)
+        loadField = makeInfoItem(loadItem)
+        batteryField = makeInfoItem(batteryItem)
+
+        // 可点击行：和内置屏开关完全一致的样式
+        toggleRow = MenuActionRow(title: "关闭内置屏（只用外接屏）", symbol: "power")
+        toggleRow.onClick = { [weak self] in
+            guard let self = self else { return }
+            self.toggle()
+            self.updateMenu()
+        }
+        toggleItem.view = toggleRow
+
+        refreshRow = MenuActionRow(title: "刷新状态", symbol: "arrow.clockwise")
+        refreshRow.onClick = { [weak self] in self?.refresh() }
+        refreshItem.view = refreshRow
+        refreshSpinner = NSProgressIndicator(frame: NSRect(x: 260 - 54, y: 5, width: 16, height: 16))
+        refreshSpinner.style = .spinning
+        refreshSpinner.controlSize = .small
+        refreshSpinner.isDisplayedWhenStopped = false
+        refreshSpinner.isHidden = true
+        refreshRow.addSubview(refreshSpinner)
+
         let quitItem = NSMenuItem(title: "退出", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
 
         menu.addItem(builtinOnItem)
         menu.addItem(.separator())
-        menu.addItem(offItem)
-        menu.addItem(onItem)
+        menu.addItem(toggleItem)
         menu.addItem(.separator())
         for item in [cpuItem, gpuItem, memItem, loadItem, batteryItem] {
-            item.isEnabled = false      // 仅展示信息
             menu.addItem(item)
         }
         menu.addItem(.separator())
@@ -328,8 +431,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         queryState()
         if desiredOff() || !builtinOn { startWatcher() }
         updateMenu()
-
-        _ = sampleCPUUsage()        // 仅记录 CPU tick 基准，不刷新界面
     }
 
     func menuWillOpen(_ menu: NSMenu) {
@@ -338,35 +439,144 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStats()
     }
 
+    // MARK: 信息行
+
+    func makeInfoItem(_ item: NSMenuItem) -> NSTextField {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 22))
+        let field = NSTextField(labelWithString: "")
+        field.lineBreakMode = .byTruncatingTail
+        field.frame = NSRect(x: 14, y: 2, width: 232, height: 18)
+        field.drawsBackground = false
+        field.isBordered = false
+        field.isEditable = false
+        field.isSelectable = false
+        container.addSubview(field)
+        item.view = container
+        return field
+    }
+
+    func setStat(_ field: NSTextField, label: String, value: String, color: NSColor = .labelColor) {
+        let labelFont = NSFont.menuFont(ofSize: 0)
+        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: labelFont.pointSize, weight: .regular)
+        let style = NSMutableParagraphStyle()
+        style.tabStops = [NSTextTab(textAlignment: .left, location: 52, options: [:])]
+        let m = NSMutableAttributedString(string: label + "\t",
+            attributes: [.font: labelFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: style])
+        m.append(NSAttributedString(string: value, attributes: [.font: valueFont, .foregroundColor: color]))
+        field.attributedStringValue = m
+    }
+
+    func setStatParts(_ field: NSTextField, label: String, parts: [(String, NSColor)]) {
+        let labelFont = NSFont.menuFont(ofSize: 0)
+        let valueFont = NSFont.monospacedDigitSystemFont(ofSize: labelFont.pointSize, weight: .regular)
+        let style = NSMutableParagraphStyle()
+        style.tabStops = [NSTextTab(textAlignment: .left, location: 52, options: [:])]
+        let m = NSMutableAttributedString(string: label + "\t",
+            attributes: [.font: labelFont, .foregroundColor: NSColor.secondaryLabelColor, .paragraphStyle: style])
+        for (i, part) in parts.enumerated() {
+            if i > 0 { m.append(NSAttributedString(string: "  ", attributes: [.font: valueFont])) }
+            m.append(NSAttributedString(string: part.0, attributes: [.font: valueFont, .foregroundColor: part.1]))
+        }
+        field.attributedStringValue = m
+    }
+
+    func tempColor(_ t: Double) -> NSColor {
+        if t >= 85 { return .systemRed }
+        if t >= 70 { return .systemOrange }
+        return .labelColor
+    }
+
+    func showLoadingRows() {
+        for (field, label) in [(cpuField, "CPU"), (gpuField, "GPU"), (memField, "内存"),
+                               (loadField, "负载"), (batteryField, "电池")] {
+            setStat(field!, label: label, value: "⟳", color: .tertiaryLabelColor)
+        }
+        gpuItem.isHidden = false
+        batteryItem.isHidden = false
+    }
+
     func updateStats(manual: Bool = false) {
+        if isRefreshing { if manual { NSSound.beep() }; return }
         let now = Date()
         if now.timeIntervalSince(lastStatsRefresh) < statsMinInterval {
             if manual { NSSound.beep() }   // 距上次刷新不足 5 秒：不刷新
             return
         }
         lastStatsRefresh = now
-        let cpu = sampleCPUUsage()
-        let cpuTemp = smctempValue("-c")
-        let gpuTemp = smctempValue("-g")
-        let mem = sampleMemory()
-        let loads = loadAverages()
-        let bat = batteryStatus()
+        isRefreshing = true
+        refreshRow?.setEnabled(false)
+        refreshSpinner?.isHidden = false
+        refreshSpinner?.startAnimation(nil)
+        if !hasStats { showLoadingRows() }
 
-        cpuItem.title = String(format: "CPU %.0f%%%@", cpu ?? 0,
-                               cpuTemp.map { String(format: " · %.1f°C", $0) } ?? "")
-        gpuItem.title = gpuTemp.map { String(format: "GPU %.1f°C", $0) } ?? "GPU 温度不可用"
-        gpuItem.isHidden = (gpuTemp == nil)
-        memItem.title = String(format: "内存 %.1f / %.0f GB", mem.usedGB, mem.totalGB)
-        loadItem.title = String(format: "负载 %.2f / %.2f / %.2f", loads[0], loads[1], loads[2])
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            _ = sampleCPUUsage()
+            usleep(250_000)
+            let cpu = sampleCPUUsage()
+            let cpuTemp = smctempValue("-c")
+            let gpuTemp = smctempValue("-g")
+            let mem = sampleMemory()
+            let loads = loadAverages()
+            let bat = batteryStatus()
+            DispatchQueue.main.async {
+                self.applyStats(cpu: cpu, cpuTemp: cpuTemp, gpuTemp: gpuTemp, mem: mem, loads: loads, bat: bat)
+                self.isRefreshing = false
+                self.hasStats = true
+                self.refreshSpinner?.stopAnimation(nil)
+                self.refreshSpinner?.isHidden = true
+                self.refreshRow?.setEnabled(true)
+            }
+        }
+    }
+
+    func applyStats(cpu: Double?, cpuTemp: Double?, gpuTemp: Double?,
+                    mem: (usedGB: Double, totalGB: Double), loads: [Double],
+                    bat: (pct: Int?, state: String)) {
+        let cores = Double(ProcessInfo.processInfo.activeProcessorCount)
+
+        var cpuValue = cpu.map { String(format: "%.0f%%", $0) } ?? "—"
+        var cpuColor = NSColor.labelColor
+        if let t = cpuTemp {
+            cpuValue += String(format: " · %.1f°C", t)
+            cpuColor = tempColor(t)
+        }
+        setStat(cpuField, label: "CPU", value: cpuValue, color: cpuColor)
+
+        if let gt = gpuTemp {
+            gpuItem.isHidden = false
+            setStat(gpuField, label: "GPU", value: String(format: "%.1f°C", gt), color: tempColor(gt))
+        } else {
+            gpuItem.isHidden = true
+        }
+
+        let memPct = mem.totalGB > 0 ? mem.usedGB / mem.totalGB * 100 : 0
+        let memColor: NSColor = memPct >= 92 ? .systemRed : (memPct >= 85 ? .systemOrange : .labelColor)
+        setStat(memField, label: "内存", value: String(format: "%.1f / %.0f GB · %.0f%%", mem.usedGB, mem.totalGB, memPct), color: memColor)
+
+        func loadColorAndDesc(_ v: Double) -> (NSColor, String) {
+            if v > cores * 2 { return (.systemRed, "过高") }
+            if v > cores { return (.systemOrange, "偏高") }
+            return (.systemGreen, "正常")
+        }
+        let l1 = loadColorAndDesc(loads[0]), l5 = loadColorAndDesc(loads[1]), l15 = loadColorAndDesc(loads[2])
+        setStatParts(loadField, label: "负载", parts: [
+            (String(format: "%.2f", loads[0]), l1.0),
+            (String(format: "%.2f", loads[1]), l5.0),
+            (String(format: "%.2f", loads[2]), l15.0)
+        ])
+        let loadTip = String(format: "系统负载（1 / 5 / 15 分钟平均）\n1 分钟：%.2f（%@）\n5 分钟：%.2f（%@）\n15 分钟：%.2f（%@）\n本机 %d 核：高于核数=偏高，高于 2 倍=过高",
+                             loads[0], l1.1, loads[1], l5.1, loads[2], l15.1, Int(cores))
+        loadField.toolTip = loadTip
+        loadField.superview?.toolTip = loadTip
+
         if let pct = bat.pct {
-            batteryItem.title = "电池 \(pct)% · \(bat.state)"
             batteryItem.isHidden = false
+            setStat(batteryField, label: "电池", value: "\(pct)% · \(bat.state)")
         } else {
             batteryItem.isHidden = true
         }
-        var tip = "内置屏开关\n" + cpuItem.title + "\n" + memItem.title + "\n" + loadItem.title
-        if let pct = bat.pct { tip += "\n电池 \(pct)% · \(bat.state)" }
-        statusItem.button?.toolTip = tip
+
     }
 
     func statusImage() -> NSImage? {
@@ -380,11 +590,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func updateMenu() {
         let on = builtinOn
-        builtinOnItem.title = on
-            ? "内置屏：开 · 外接屏：\(externals)"
-            : "内置屏：关 · 外接屏：\(externals)"
-        offItem.isEnabled = on && externals > 0
-        onItem.isEnabled = !on
+        headerField?.attributedStringValue = NSAttributedString(
+            string: on ? "内置屏：开 · 外接屏：\(externals)" : "内置屏：关 · 外接屏：\(externals)",
+            attributes: [.font: NSFont.menuFont(ofSize: 0), .foregroundColor: NSColor.labelColor])
+        toggleRow?.setTitle(on ? "关闭内置屏（只用外接屏）" : "打开内置屏")
+        toggleRow?.setEnabled(on ? (externals > 0) : true)
         statusItem.button?.image = statusImage()
     }
 
@@ -409,25 +619,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         watcher = nil
     }
 
-    @objc func off() {
+    @objc func toggle() {
         queryState()
-        guard builtinID != 0, externals > 0 else { updateMenu(); return }
-        try? String(builtinID).write(to: stateFile, atomically: true, encoding: .utf8)
-        setDesiredOff(true)
-        if setEnabled(builtinID, false) {
-            builtinID = 0
-            startWatcher()
+        if builtinOn {
+            guard builtinID != 0, externals > 0 else { updateMenu(); return }
         }
-        updateMenu()
-    }
-
-    @objc func on() {
-        setDesiredOff(false)
-        queryState()
-        if builtinID == 0 { _ = setEnabled(savedBuiltinID(), true) }
-        stopWatcher()
-        queryState()
-        updateMenu()
+        let turningOff = builtinOn
+        menu.cancelTracking()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            let alert = NSAlert()
+            if turningOff {
+                alert.messageText = "关闭内置屏？"
+                alert.informativeText = "将关闭笔记本内置屏幕，只保留外接屏。"
+                alert.addButton(withTitle: "关闭内置屏")
+            } else {
+                alert.messageText = "打开内置屏？"
+                alert.informativeText = "将重新启用笔记本内置屏幕。"
+                alert.addButton(withTitle: "打开内置屏")
+            }
+            alert.addButton(withTitle: "取消")
+            NSApp.activate(ignoringOtherApps: true)
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            if turningOff {
+                try? String(self.builtinID).write(to: stateFile, atomically: true, encoding: .utf8)
+                setDesiredOff(true)
+                if setEnabled(self.builtinID, false) {
+                    self.builtinID = 0
+                    self.startWatcher()
+                }
+            } else {
+                setDesiredOff(false)
+                _ = setEnabled(savedBuiltinID(), true)
+                self.stopWatcher()
+                self.queryState()
+            }
+            self.updateMenu()
+        }
     }
 
     @objc func refresh() {
