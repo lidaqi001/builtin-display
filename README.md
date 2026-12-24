@@ -10,6 +10,7 @@ macOS 菜单栏小工具：合上盖子之外的另一种「只用外接屏」�
 - 记住你的选择（`~/.builtin-display-desired`），在锁屏/解锁、睡眠唤醒、插拔外接屏后自动恢复「只用外接屏」状态
 - **没有外接屏时自动打开内置屏**（避免拔线后黑屏）
 - 事件驱动（`CGDisplayRegisterReconfigurationCallback`）+ 5 秒兜底轮询；检查逻辑在全新的短命子进程里执行，避免长时间运行进程的显示器列表过期
+- 菜单里附带系统状态：CPU 使用率 / 温度、GPU 温度、内存占用、负载（1/5/15 分钟）、电池电量与供电状态（每 3 秒刷新，鼠标悬停图标也有）
 - 自带命令行版 `builtin-display`：`list | status | off | on`
 
 ## 环境要求
@@ -17,6 +18,7 @@ macOS 菜单栏小工具：合上盖子之外的另一种「只用外接屏」�
 - Apple Silicon Mac（M 系列；Intel 未测试，可能可用）
 - macOS 13 及以上（在 macOS 15.7 / Swift 6.2 上测试通过）
 - Xcode Command Line Tools（`swiftc`）
+- 温度读取需要 [smctemp](https://github.com/narugit/smctemp)：`brew tap narugit/tap && brew install smctemp`（可选；没装时温度显示不可用，其余指标不受影响）
 
 ## 构建
 
@@ -43,6 +45,7 @@ open /Applications/BuiltinDisplay.app
 
 - **关闭内置屏（只用外接屏）**：关闭内置屏，并记住该状态
 - **打开内置屏**：恢复内置屏，并记住该状态
+- **CPU / GPU / 内存 / 负载 / 电池**：只读状态行（每 3 秒刷新）
 - **刷新状态**：重新读取当前显示器状态
 - **退出**：退出 App（退出后不再自动维持/恢复状态）
 

@@ -11,6 +11,8 @@
 
 import AppKit
 import CoreGraphics
+import Darwin
+import IOKit.ps
 import Foundation
 
 @_silgen_name("CGSConfigureDisplayEnabled")
@@ -82,7 +84,123 @@ func execSelf(_ args: [String], captureOutput: Bool = false) -> (String, Int32) 
     return (String(data: data, encoding: .utf8) ?? "", p.terminationStatus)
 }
 
+// MARK: - 系统状态（CPU 使用率/温度、内存、负载、电池）
+
+struct StatsSample {
+    var cpuPct: Double?
+    var cpuTemp: Double?
+    var gpuTemp: Double?
+    var memUsedGB: Double = 0
+    var memTotalGB: Double = 0
+    var load: [Double] = [0, 0, 0]
+    var batteryPct: Int?
+    var batteryState: String = ""
+}
+
+var prevCPUTicks: (user: UInt32, system: UInt32, idle: UInt32, nice: UInt32)?
+
+func sampleCPUUsage() -> Double? {
+    var info = host_cpu_load_info_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<host_cpu_load_info_data_t>.size / MemoryLayout<integer_t>.size)
+    let kr = withUnsafeMutablePointer(to: &info) { ptr in
+        ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { ip in
+            host_statistics(mach_host_self(), HOST_CPU_LOAD_INFO, ip, &count)
+        }
+    }
+    guard kr == KERN_SUCCESS else { return nil }
+    let cur = (info.cpu_ticks.0, info.cpu_ticks.1, info.cpu_ticks.2, info.cpu_ticks.3) // user, system, idle, nice
+    defer { prevCPUTicks = cur }
+    guard let prev = prevCPUTicks else { return nil }
+    let du = Double(cur.0 &- prev.user), ds = Double(cur.1 &- prev.system)
+    let di = Double(cur.2 &- prev.idle), dn = Double(cur.3 &- prev.nice)
+    let total = du + ds + di + dn
+    guard total > 0 else { return nil }
+    return (du + ds + dn) / total * 100
+}
+
+func sampleMemory() -> (usedGB: Double, totalGB: Double) {
+    var total: UInt64 = 0
+    var size = MemoryLayout<UInt64>.size
+    sysctlbyname("hw.memsize", &total, &size, nil, 0)
+    var pageSize: vm_size_t = 0
+    host_page_size(mach_host_self(), &pageSize)
+    var vm = vm_statistics64_data_t()
+    var count = mach_msg_type_number_t(MemoryLayout<vm_statistics64_data_t>.size / MemoryLayout<integer_t>.size)
+    let kr = withUnsafeMutablePointer(to: &vm) { ptr in
+        ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { ip in
+            host_statistics64(mach_host_self(), HOST_VM_INFO64, ip, &count)
+        }
+    }
+    guard kr == KERN_SUCCESS else { return (0, Double(total) / 1_073_741_824) }
+    let internalP = Double(vm.internal_page_count) - Double(vm.purgeable_count)
+    let usedBytes = (internalP + Double(vm.wire_count) + Double(vm.compressor_page_count)) * Double(pageSize)
+    return (max(0, usedBytes) / 1_073_741_824, Double(total) / 1_073_741_824)
+}
+
+func loadAverages() -> [Double] {
+    var loads = [Double](repeating: 0, count: 3)
+    if getloadavg(&loads, 3) < 0 { return [0, 0, 0] }
+    return loads
+}
+
+func batteryStatus() -> (pct: Int?, state: String) {
+    guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+          let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] else {
+        return (nil, "")
+    }
+    for src in sources {
+        guard let desc = IOPSGetPowerSourceDescription(snapshot, src)?.takeUnretainedValue() as? [String: Any] else { continue }
+        if (desc[kIOPSPowerSourceStateKey as String] as? String) == kIOPSInternalBatteryType as String || desc[kIOPSIsPresentKey as String] as? Bool == true {
+            let pct = desc[kIOPSCurrentCapacityKey as String] as? Int
+            let charging = desc[kIOPSIsChargingKey as String] as? Bool ?? false
+            let ac = (desc[kIOPSPowerSourceStateKey as String] as? String) == kIOPSACPowerValue as String
+            let state = charging ? "充电中" : (ac ? "已插电" : "电池供电")
+            if pct != nil { return (pct, state) }
+        }
+    }
+    return (nil, "")
+}
+
+func smctempValue(_ flag: String) -> Double? {
+    for path in ["/opt/homebrew/bin/smctemp", "/usr/local/bin/smctemp"] where FileManager.default.isExecutableFile(atPath: path) {
+        let (out, code) = execBinary(path, [flag])
+        if code == 0, let v = Double(out.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .whitespaces).first ?? "") {
+            return v
+        }
+    }
+    return nil
+}
+
+func execBinary(_ path: String, _ args: [String]) -> (String, Int32) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    do { try p.run() } catch { return ("", -1) }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return (String(data: data, encoding: .utf8) ?? "", p.terminationStatus)
+}
+
 // MARK: - 子进程模式
+
+if CommandLine.arguments.contains("--stats") {
+    let cpu = sampleCPUUsage()
+    usleep(200_000)
+    let cpu2 = sampleCPUUsage()   // 第一次只记录基准，第二次才有使用率
+    let mem = sampleMemory()
+    let loads = loadAverages()
+    let bat = batteryStatus()
+    print(String(format: "CPU %.0f%%%@", cpu2 ?? cpu ?? 0,
+                 smctempValue("-c").map { String(format: " · %.1f°C", $0) } ?? ""))
+    if let g = smctempValue("-g") { print(String(format: "GPU %.1f°C", g)) }
+    print(String(format: "内存 %.1f / %.0f GB", mem.usedGB, mem.totalGB))
+    print(String(format: "负载 %.2f / %.2f / %.2f", loads[0], loads[1], loads[2]))
+    if let pct = bat.pct { print("电池 \(pct)% · \(bat.state)") }
+    exit(0)
+}
 
 if CommandLine.arguments.contains("--status") {
     print("\(builtinDisplay() ?? 0) \(usableExternalCount())")
@@ -145,6 +263,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let offItem = NSMenuItem(title: "关闭内置屏（只用外接屏）", action: #selector(off), keyEquivalent: "")
     let onItem = NSMenuItem(title: "打开内置屏", action: #selector(on), keyEquivalent: "")
 
+    let cpuItem = NSMenuItem(title: "CPU —", action: nil, keyEquivalent: "")
+    let gpuItem = NSMenuItem(title: "GPU —", action: nil, keyEquivalent: "")
+    let memItem = NSMenuItem(title: "内存 —", action: nil, keyEquivalent: "")
+    let loadItem = NSMenuItem(title: "负载 —", action: nil, keyEquivalent: "")
+    let batteryItem = NSMenuItem(title: "电池 —", action: nil, keyEquivalent: "")
+    var statsTimer: Timer?
+
     var watcher: Process?
     var builtinID: CGDirectDisplayID = 0
     var externals = 0
@@ -181,6 +306,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(offItem)
         menu.addItem(onItem)
         menu.addItem(.separator())
+        for item in [cpuItem, gpuItem, memItem, loadItem, batteryItem] {
+            item.isEnabled = false      // 仅展示信息
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
         menu.addItem(refreshItem)
         menu.addItem(.separator())
         menu.addItem(quitItem)
@@ -189,11 +319,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         queryState()
         if desiredOff() || !builtinOn { startWatcher() }
         updateMenu()
+
+        updateStats()
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            self?.updateStats()
+        }
+        RunLoop.main.add(statsTimer!, forMode: .common)
     }
 
     func menuWillOpen(_ menu: NSMenu) {
         queryState()
         updateMenu()
+        updateStats()
+    }
+
+    func updateStats() {
+        let cpu = sampleCPUUsage()
+        let cpuTemp = smctempValue("-c")
+        let gpuTemp = smctempValue("-g")
+        let mem = sampleMemory()
+        let loads = loadAverages()
+        let bat = batteryStatus()
+
+        cpuItem.title = String(format: "CPU %.0f%%%@", cpu ?? 0,
+                               cpuTemp.map { String(format: " · %.1f°C", $0) } ?? "")
+        gpuItem.title = gpuTemp.map { String(format: "GPU %.1f°C", $0) } ?? "GPU 温度不可用"
+        gpuItem.isHidden = (gpuTemp == nil)
+        memItem.title = String(format: "内存 %.1f / %.0f GB", mem.usedGB, mem.totalGB)
+        loadItem.title = String(format: "负载 %.2f / %.2f / %.2f", loads[0], loads[1], loads[2])
+        if let pct = bat.pct {
+            batteryItem.title = "电池 \(pct)% · \(bat.state)"
+            batteryItem.isHidden = false
+        } else {
+            batteryItem.isHidden = true
+        }
+        var tip = "内置屏开关\n" + cpuItem.title + "\n" + memItem.title + "\n" + loadItem.title
+        if let pct = bat.pct { tip += "\n电池 \(pct)% · \(bat.state)" }
+        statusItem.button?.toolTip = tip
     }
 
     func statusImage() -> NSImage? {
